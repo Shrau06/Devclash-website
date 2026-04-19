@@ -3,20 +3,21 @@ import json
 import time
 import hashlib
 import requests
+import re
 from groq import Groq
 from dotenv import load_dotenv
 
-# .env फाईल लोड करा
+# Load .env file
 load_dotenv()
 
 class TransactionAgent:
     def __init__(self):
-        self.client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self.client = Groq(api_key=os.getenv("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"))
         self.model = "llama-3.1-8b-instant"
-        self.app_key = os.getenv("GOPLUS_APP_KEY")
-        self.app_secret = os.getenv("GOPLUS_APP_SECRET")
+        self.app_key = os.getenv("3938KufbGAr78p4tH8wV")
+        self.app_secret = os.getenv("rdskvsTqGx7B4SyDEuzaFtUE4QB2EGK5")
 
-        # Trusted addresses for quick matching
+        # Trusted addresses
         self.VERIFIED_REGISTRY = {
             "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D": "Uniswap V2 Router",
             "0xE592427A0AEce92De3Edee1F18E0157C05861564": "Uniswap V3 Router",
@@ -24,16 +25,13 @@ class TransactionAgent:
         }
 
     def _get_goplus_security(self, address):
-        """GoPlus API कडून security डेटा मिळवण्यासाठी (Marathi: Security Check)"""
         if not self.app_key or not self.app_secret:
-            return {"error": "API Keys missing"}
+            return {}
 
         timestamp = str(int(time.time()))
-        # Signature तयार करणे (SHA1 logic)
         auth_string = f"{self.app_key}{timestamp}{self.app_secret}"
         signature = hashlib.sha1(auth_string.encode()).hexdigest()
 
-        # Chain ID 1 = Ethereum. तुम्ही 56 (BSC) सुद्धा वापरू शकता.
         url = f"https://api.gopluslabs.io/api/v1/address_security/{address}?chain_id=1"
         headers = {
             "Authorization": signature,
@@ -50,58 +48,78 @@ class TransactionAgent:
             print(f"GoPlus API Error: {e}")
             return {}
 
-    def analyze(self, text: str):
-        # 1. टेक्स्ट मधून address शोधणे (Simple extraction)
-        # ही logic फक्त test साठी आहे, real app मध्ये regex वापरावा लागतो.
-        detected_address = ""
-        words = text.split()
-        for word in words:
-            if word.startswith("0x") and len(word) >= 42:
-                detected_address = word
-                break
+    def _extract_address(self, text):
+        """Better Ethereum address detection using regex"""
+        match = re.search(r"0x[a-fA-F0-9]{40}", text)
+        return match.group(0) if match else ""
 
-        # 2. Local Registry आणि GoPlus कडून डेटा गोळा करणे
+    def analyze(self, text: str):
+        # 1. Extract address
+        detected_address = self._extract_address(text)
+
+        # 2. Get security data
         is_verified = self.VERIFIED_REGISTRY.get(detected_address, "Unknown Address")
         security_data = {}
         if detected_address:
             security_data = self._get_goplus_security(detected_address)
 
-        # 3. AI ला डेटा पाठवणे (The Brain Logic)
+        # 3. Prompt
         prompt = f"""
-        You are a Web3 Security Expert. Analyze this transaction:
-        User Input: "{text}"
-        
-        Security Facts:
-        - Registry Match: {is_verified}
-        - GoPlus 'is_malicious' flag: {security_data.get('is_malicious', '0')}
-        - Blacklist info: {security_data.get('data_source', 'Clean')}
-        - Honeypot check: {security_data.get('honeypot', 'N/A')}
+You are a Web3 Security Expert. Analyze this transaction.
 
-        Instructions:
-        1. If 'is_malicious' is 1, Risk is HIGH, Decision is BLOCK.
-        2. If Address is in Registry, Risk is LOW, Decision is APPROVE.
-        3. Otherwise, use your judgment based on the intent.
+User Input: "{text}"
 
-        Return strictly JSON:
-        {{
-            "type": "transfer|approve|swap",
-            "risk": "Low|Medium|High",
-            "reason": "Explain the security data found",
-            "explanation": "Simple summary for the user",
-            "decision": "APPROVE|WARN|BLOCK"
-        }}
-        """
+Security Facts:
+- Registry Match: {is_verified}
+- GoPlus is_malicious: {security_data.get('is_malicious', '0')}
+- Blacklist: {security_data.get('data_source', 'Clean')}
+- Honeypot: {security_data.get('honeypot', 'N/A')}
+
+Rules:
+- Do NOT use markdown, stars (*), or formatting symbols.
+- Keep explanation max 2 lines.
+- Keep reason max 2 lines.
+- Total response must be short (5–6 lines max).
+- Output only valid JSON.
+
+Decision Logic:
+1. If is_malicious = 1 → HIGH → BLOCK
+2. If address is verified → LOW → APPROVE
+3. Otherwise → MEDIUM → WARN
+
+Return JSON:
+{{
+  "type": "transfer|approve|swap",
+  "risk": "Low|Medium|High",
+  "reason": "short reason",
+  "explanation": "short explanation",
+  "decision": "APPROVE|WARN|BLOCK"
+}}
+"""
 
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"}
+            response_format={"type": "json_object"},
+            temperature=0
         )
+
         return json.loads(response.choices[0].message.content)
 
     def chat(self, question: str):
+        prompt = f"""
+Answer the user's question in a simple way.
+- No markdown or stars
+- Max 5 lines only
+- Clear and beginner-friendly
+
+Question: {question}
+"""
+
         response = self.client.chat.completions.create(
             model=self.model,
-            messages=[{"role": "user", "content": question}]
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.5
         )
-        return response.choices[0].message.content
+
+        return response.choices[0].message.content.strip()
